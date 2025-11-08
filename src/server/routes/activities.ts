@@ -1,167 +1,121 @@
-//src/server/routes/activities.ts
+// src/server/routes/activities.ts
 import { Router } from "express";
 import { z } from "zod";
 import { requireAuth, AuthReq } from "../middleware/auth.js";
-import fs from "fs/promises";
-import path from "path";
+import { prisma } from "../prisma.js";
 
-export type Activity = {
-    id: string;
-    userId: string;
-    type: "alongamento" | "caminhada" | "corrida" | "pedalada" | "yoga" | "outro";
-    dateISO: string;
-    durationMin: number;
-    distanceKm?: number;
-    intensity: "low" | "medium" | "high";
-    mood: 1 | 2 | 3 | 4 | 5;
-    environment: "open" | "closed";
-    notes?: string;
-    calories?: number;
+export type ActivityKey = "alongamento" | "caminhada" | "corrida" | "pedalada" | "yoga" | "outro";
+export type Intensity = "low" | "medium" | "high";
+export type Environment = "open" | "closed";
+
+export type ActivityDTO = {
+  id: string;
+  userId: string;
+  type: ActivityKey;
+  dateIso: string;
+  durationMin: number;
+  distanceKm?: number;
+  intensity: Intensity;
+  mood?: 1 | 2 | 3 | 4 | 5;
+  environment?: Environment;
+  notes?: string;
+  calories?: number;
 };
 
-// --------------------------------------
-// Persistência em arquivo JSON (simples)
-// --------------------------------------
-const DATA_DIR = path.resolve(process.cwd(), "data");
-const DATA_FILE = path.join(DATA_DIR, "activities.json");
-
-// Mapa em memória por usuário
-export const mem = new Map<string, Activity[]>();
-
-async function ensureDir() {
-    try {
-        await fs.mkdir(DATA_DIR, { recursive: true });
-    } catch {
-        // ignore
-    }
-}
-
-async function loadFromDisk() {
-    await ensureDir();
-    try {
-        const raw = await fs.readFile(DATA_FILE, "utf-8");
-        const json: Record<string, Activity[]> = JSON.parse(raw);
-        mem.clear();
-        for (const [uid, list] of Object.entries(json)) {
-            mem.set(uid, list);
-        }
-        console.log(`[activities] carregado de disco (${Object.keys(json).length} usuários)`);
-    } catch {
-        // sem arquivo ainda, ok
-    }
-}
-
-async function saveToDisk() {
-    await ensureDir();
-    const obj: Record<string, Activity[]> = {};
-    for (const [uid, list] of mem.entries()) obj[uid] = list;
-    await fs.writeFile(DATA_FILE, JSON.stringify(obj, null, 2), "utf-8");
-}
-
-// carrega sem top-level await (mais compatível)
-loadFromDisk().catch((e) => console.error("Erro ao carregar activities:", e));
-
-// salva com debounce para reduzir IO
-let saveTimer: NodeJS.Timeout | null = null;
-function scheduleSave() {
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-        saveToDisk().catch((e) => console.error("Erro ao salvar activities:", e));
-    }, 300);
-}
-
-// --------------------------------------
-// validação + cálculo de calorias
-// --------------------------------------
 const schema = z.object({
-    type: z.enum(["alongamento", "caminhada", "corrida", "pedalada", "yoga", "outro"]),
-    dateISO: z.string(),
-    durationMin: z.number().int().nonnegative(),
-    distanceKm: z.number().nonnegative().optional(),
-    intensity: z.enum(["low", "medium", "high"]),
-    mood: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)]),
-    environment: z.enum(["open", "closed"]),
-    notes: z.string().max(500).optional(),
-    calories: z.number().nonnegative().optional(),
+  type: z.enum(["alongamento","caminhada","corrida","pedalada","yoga","outro"]),
+  dateIso: z.string(),
+  durationMin: z.number().int().nonnegative(),
+  distanceKm: z.number().nonnegative().optional(),
+  intensity: z.enum(["low","medium","high"]),
+  mood: z.union([z.literal(1),z.literal(2),z.literal(3),z.literal(4),z.literal(5)]).optional(),
+  environment: z.enum(["open","closed"]).optional(),
+  notes: z.string().max(500).optional(),
+  calories: z.number().nonnegative().optional(),
 });
 
-export function estimateCalories(
-    type: Activity["type"],
-    durationMin: number,
-    intensity: Activity["intensity"],
-    kg = 70
-) {
-    const METS: Record<Activity["type"], number> = {
-        alongamento: 2.3,
-        caminhada: 3.5,
-        corrida: 9,
-        pedalada: 7,
-        yoga: 3,
-        outro: 3.5,
-    };
-    const MULT: Record<Activity["intensity"], number> = { low: 0.85, medium: 1, high: 1.15 };
-    const met = (METS[type] ?? 3.5) * (MULT[intensity] ?? 1);
-    return Math.round(((met * 3.5 * kg) / 200) * durationMin);
+function estimateCalories(type: ActivityKey, durationMin: number, intensity: Intensity, kg = 70) {
+  const METS: Record<ActivityKey, number> = { alongamento: 2.3, caminhada: 3.5, corrida: 9, pedalada: 7, yoga: 3, outro: 3.5 };
+  const MULT: Record<Intensity, number> = { low: 0.85, medium: 1, high: 1.15 };
+  const met = (METS[type] ?? 3.5) * (MULT[intensity] ?? 1);
+  return Math.round(((met * 3.5 * kg) / 200) * durationMin);
 }
 
-// --------------------------------------
-// Leitura pública (para outros módulos)
-// --------------------------------------
-export function getUserActivities(userId: string): Activity[] {
-    return (mem.get(userId) ?? []).slice();
-}
-
-/**
- * ✅ Novo: addActivityForUser
- * Permite que outros módulos (ex.: challenges) criem uma atividade
- * usando a MESMA fonte de dados das métricas.
- */
-export function addActivityForUser(
-    userId: string,
-    data: Omit<Activity, "id" | "userId" | "calories"> & { id?: string; calories?: number }
-): Activity {
-    const created: Activity = {
-        ...data,
-        id: data.id ?? `act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        userId,
-        calories:
-            typeof data.calories === "number"
-                ? data.calories
-                : estimateCalories(data.type, data.durationMin, data.intensity),
-    };
-    const prev = mem.get(userId) ?? [];
-    mem.set(userId, [created, ...prev]);
-    scheduleSave();
-    return created;
-}
-
-// --------------------------------------
-// rotas
-// --------------------------------------
 const router = Router();
 
-// Lista atividades do usuário (ordenadas por data desc)
-router.get("/", requireAuth, (req: AuthReq, res) => {
-    const ordered = getUserActivities(req.userId!).sort(
-        (a, b) => +new Date(b.dateISO) - +new Date(a.dateISO)
-    );
-    res.json(ordered);
+router.get("/", requireAuth, async (req: AuthReq, res) => {
+  const uid = req.userId!;
+  const rows = await prisma.activity.findMany({
+    where: { userId: uid },
+    orderBy: { dateIso: "desc" },
+  });
+
+  const out: ActivityDTO[] = rows.map(r => ({
+    id: r.id,
+    userId: r.userId,
+    type: r.type as ActivityKey,
+    dateIso: r.dateIso.toISOString(),
+    durationMin: r.durationMin,
+    distanceKm: r.distanceKm ? Number(r.distanceKm) : undefined,
+    intensity: r.intensity as Intensity,
+    mood: (typeof r.mood === "number" ? (r.mood as 1|2|3|4|5) : undefined),
+    environment: r.environment as Environment | undefined,
+    notes: r.notes ?? undefined,
+    calories: r.calories ?? undefined,
+  }));
+
+  res.json(out);
 });
 
-// Cria atividade
 router.post("/", requireAuth, async (req: AuthReq, res) => {
-    const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-    const data = parsed.data;
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const data = parsed.data;
+  const uid = req.userId!;
 
-    const created = addActivityForUser(req.userId!, data);
-    res.status(201).json(created);
+  const calories = typeof data.calories === "number"
+    ? data.calories
+    : estimateCalories(data.type, data.durationMin, data.intensity);
+
+  const created = await prisma.activity.create({
+    data: {
+      userId: uid,
+      type: data.type,
+      dateIso: new Date(data.dateIso),
+      durationMin: data.durationMin,
+      distanceKm: typeof data.distanceKm === "number" ? data.distanceKm : undefined,
+      intensity: data.intensity,
+      mood: data.mood,
+      environment: data.environment,
+      notes: data.notes,
+      calories,
+    },
+  });
+
+  const out: ActivityDTO = {
+    id: created.id,
+    userId: created.userId,
+    type: created.type as ActivityKey,
+    dateIso: created.dateIso.toISOString(),
+    durationMin: created.durationMin,
+    distanceKm: created.distanceKm ? Number(created.distanceKm) : undefined,
+    intensity: created.intensity as Intensity,
+    mood: (typeof created.mood === "number" ? (created.mood as 1|2|3|4|5) : undefined),
+    environment: created.environment as Environment | undefined,
+    notes: created.notes ?? undefined,
+    calories: created.calories ?? undefined,
+  };
+
+  res.status(201).json(out);
 });
 
-// Exporta todas as atividades do usuário
-router.get("/export", requireAuth, (req: AuthReq, res) => {
-    res.json(getUserActivities(req.userId!));
+router.get("/export", requireAuth, async (req: AuthReq, res) => {
+  const uid = req.userId!;
+  const rows = await prisma.activity.findMany({
+    where: { userId: uid },
+    orderBy: { dateIso: "desc" },
+  });
+  res.json(rows);
 });
 
 export default router;
-
